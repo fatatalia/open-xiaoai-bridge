@@ -60,18 +60,40 @@ class AudioGate:
         没有读者就 return"的那点开销都没有。失败不影响正确性：即使注销失败，
         XiaoAI.on_input_data() 里的 has_readers() 早退仍会挡住后续处理，
         只是多一次空函数调用。
+
+        ⚠ 注销必须在后台线程做，不能同步等（2026-11-20 实测死锁）：
+        close() 是 HTTP 线程调用的，此刻麦克风数据仍在流入，Rust 侧可能正持有
+        call_fn 的读锁执行 on_input_data。同步调 unregister_fn 会去争同一把锁的
+        写端，而 HTTP 线程又握着 GIL —— 与对方构成循环等待，整个解释器冻死，
+        连「电视关了把语音打开」的恢复请求都收不进来。
         """
-        try:
-            import open_xiaoai_server
 
-            from core.xiaoai import XiaoAI
+        def _work() -> None:
+            try:
+                import open_xiaoai_server
 
-            if enable:
-                open_xiaoai_server.register_fn("on_input_data", XiaoAI.on_input_data)
-            else:
-                open_xiaoai_server.unregister_fn("on_input_data")
-        except Exception as exc:  # 降级：交给 has_readers() 早退兜底
-            logger.debug(f"[AudioGate] Rust 侧回调{'注册' if enable else '注销'}失败: {exc}")
+                from core.xiaoai import XiaoAI
+
+                if enable:
+                    open_xiaoai_server.register_fn("on_input_data", XiaoAI.on_input_data)
+                else:
+                    open_xiaoai_server.unregister_fn("on_input_data")
+            except Exception as exc:  # 降级：交给 has_readers() 早退兜底
+                logger.debug(
+                    f"[AudioGate] Rust 侧回调{'注册' if enable else '注销'}失败: {exc}"
+                )
+
+        if enable:
+            # 注册必须成功，否则恢复后语音根本收不到数据 —— 同步等到底。
+            _work()
+            return
+
+        # 注销只省开销、不影响正确性（has_readers() 会兜底）⇒ 值得用超时换不阻塞。
+        worker = threading.Thread(target=_work, name="audiogate-unregister", daemon=True)
+        worker.start()
+        worker.join(timeout=2.0)
+        if worker.is_alive():
+            logger.warning("[AudioGate] Rust 侧回调注销超时，已放弃等待（has_readers() 兜底）")
 
     def close(self, reason: str = "") -> bool:
         """关闭语音输入。幂等：已关闭时返回 False 且不重复操作。"""
