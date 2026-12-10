@@ -193,8 +193,10 @@ echo ""
 
 # 添加 MOSS venv 的 site-packages 到 PYTHONPATH，让 PiperTTS 的 Python binding
 # 能找到 torch（PyTorch 不再为 macOS x86_64 提供官方 wheel，从 MOSS 环境复用）
+# 仅 x86_64 需要复用 MOSS 的 torch wheel；arm64 自带官方 wheel，
+# 且旧机搬来的 x86 site-packages 会抢先命中 numpy 导致 ImportError。
 MOSS_SITE_PKG="$HOME/project/moss-tts/.venv-py312/lib/python3.12/site-packages"
-if [ -d "$MOSS_SITE_PKG/torch" ]; then
+if [ "$(uname -m)" = "x86_64" ] && [ -d "$MOSS_SITE_PKG/torch" ]; then
     export PYTHONPATH="${MOSS_SITE_PKG}${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
